@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 
 try:
@@ -19,6 +20,33 @@ from .repository import QuestionRepository
 
 
 SUPPORTED_SUFFIXES = {".docx", ".pdf", ".txt"}
+
+SUBJECT_KEYWORDS = [
+    ("语文", ["语文", "作文", "文言文", "古诗文"]),
+    ("数学", ["数学", "整式", "几何", "函数", "方程"]),
+    ("英语", ["英语", "english"]),
+    ("政治", ["政治", "道法", "道德与法治"]),
+    ("历史", ["历史"]),
+    ("地理", ["地理"]),
+    ("生物", ["生物"]),
+    ("物理", ["物理"]),
+    ("化学", ["化学"]),
+]
+
+GRADE_PATTERNS = [
+    ("一年级", [r"一年级", r"\b1年级\b"]),
+    ("二年级", [r"二年级", r"\b2年级\b"]),
+    ("三年级", [r"三年级", r"\b3年级\b"]),
+    ("四年级", [r"四年级", r"\b4年级\b"]),
+    ("五年级", [r"五年级", r"\b5年级\b"]),
+    ("六年级", [r"六年级", r"\b6年级\b"]),
+    ("七年级", [r"七年级", r"7年级", r"初一"]),
+    ("八年级", [r"八年级", r"8年级", r"初二"]),
+    ("九年级", [r"九年级", r"9年级", r"初三"]),
+    ("高中", [r"高中"]),
+    ("初中", [r"初中"]),
+    ("小学", [r"小学"]),
+]
 
 
 def read_txt_file(file_path):
@@ -89,6 +117,66 @@ def iter_input_files(input_dir):
             yield path
 
 
+def normalize_text(value):
+    return (value or "").strip()
+
+
+def infer_subject_from_text(text):
+    source_text = normalize_text(text).lower()
+    if not source_text:
+        return ""
+    for subject, keywords in SUBJECT_KEYWORDS:
+        for keyword in keywords:
+            if keyword.lower() in source_text:
+                return subject
+    return ""
+
+
+def infer_grade_from_text(text):
+    source_text = normalize_text(text)
+    if not source_text:
+        return ""
+    for grade, patterns in GRADE_PATTERNS:
+        for pattern in patterns:
+            if re.search(pattern, source_text, re.IGNORECASE):
+                return grade
+    return ""
+
+
+def infer_metadata_for_path(file_path, default_subject="", default_grade=""):
+    resolved_path = Path(file_path)
+    file_name = resolved_path.name
+    directory_parts = list(resolved_path.parent.parts)
+
+    subject = normalize_text(default_subject) or infer_subject_from_text(file_name)
+    grade = normalize_text(default_grade) or infer_grade_from_text(file_name)
+
+    if not subject:
+        for part in reversed(directory_parts):
+            subject = infer_subject_from_text(part)
+            if subject:
+                break
+
+    if not grade:
+        for part in reversed(directory_parts):
+            grade = infer_grade_from_text(part)
+            if grade:
+                break
+
+    warnings = []
+    if not subject:
+        warnings.append("subject")
+    if not grade:
+        warnings.append("grade")
+
+    return {
+        "subject": subject,
+        "grade": grade,
+        "warnings": warnings,
+        "source_path": str(resolved_path),
+    }
+
+
 def import_paths(
     input_paths,
     db_path=None,
@@ -100,7 +188,14 @@ def import_paths(
     rebuild_index=False,
 ):
     repository = QuestionRepository(db_path or DEFAULT_DB_PATH)
-    summary = {"imported_files": 0, "skipped_files": 0, "failed_files": 0, "imported_questions": 0, "errors": []}
+    summary = {
+        "imported_files": 0,
+        "skipped_files": 0,
+        "failed_files": 0,
+        "imported_questions": 0,
+        "errors": [],
+        "inference_warnings": [],
+    }
 
     for file_path in input_paths:
         path = Path(file_path)
@@ -115,6 +210,7 @@ def import_paths(
             and existing["content_hash"] == content_hash
             and int(existing["modified_ns"]) == int(stat.st_mtime_ns)
             and existing["parse_status"] == "success"
+            and not repository.file_needs_metadata_refresh(existing["id"])
         ):
             summary["skipped_files"] += 1
             continue
@@ -128,13 +224,21 @@ def import_paths(
         )
         try:
             content_text = load_file_text(path)
+            inferred = infer_metadata_for_path(path, default_subject=subject, default_grade=grade)
+            if inferred["warnings"]:
+                summary["inference_warnings"].append(
+                    {
+                        "file": str(path),
+                        "missing": inferred["warnings"],
+                    }
+                )
             question_blocks = extract_all_question_blocks(content_text)
             question_records = [
                 question_to_record(
                     block,
                     file_id=file_record["id"],
-                    subject=subject,
-                    grade=grade,
+                    subject=inferred["subject"],
+                    grade=inferred["grade"],
                     chapter=chapter,
                     section=section,
                     difficulty=difficulty,

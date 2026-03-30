@@ -3,6 +3,7 @@ import uuid
 from pathlib import Path
 
 from question_bank.db import initialize_database
+from question_bank.importer import infer_metadata_for_path
 from question_bank.parsing import extract_all_question_blocks, question_to_record
 from question_bank.repository import QuestionRepository
 
@@ -62,6 +63,25 @@ class QuestionBankTests(unittest.TestCase):
         payload = self.repository.search_questions(query="", subject="数学", question_type="objective", page=1, page_size=10)
         self.assertEqual(1, payload["total"])
         self.assertEqual("数学", payload["results"][0]["subject"])
+
+    def test_infer_metadata_prefers_filename(self):
+        inferred = infer_metadata_for_path(Path("data") / "九年级下学期期中语文试题.docx")
+        self.assertEqual("语文", inferred["subject"])
+        self.assertEqual("九年级", inferred["grade"])
+
+    def test_infer_metadata_uses_directory_when_filename_missing(self):
+        inferred = infer_metadata_for_path(Path("data") / "初中" / "数学" / "综合测试.docx")
+        self.assertEqual("数学", inferred["subject"])
+        self.assertEqual("初中", inferred["grade"])
+
+    def test_infer_metadata_keeps_cli_defaults_first(self):
+        inferred = infer_metadata_for_path(
+            Path("data") / "九年级下学期期中语文试题.docx",
+            default_subject="历史",
+            default_grade="高中",
+        )
+        self.assertEqual("历史", inferred["subject"])
+        self.assertEqual("高中", inferred["grade"])
 
 
 if __name__ == "__main__":

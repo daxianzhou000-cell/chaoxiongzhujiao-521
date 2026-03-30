@@ -105,6 +105,19 @@ class QuestionRepository:
             row = connection.execute("SELECT * FROM files WHERE file_path = ?", (str(file_path),)).fetchone()
             return dict(row) if row else None
 
+    def file_needs_metadata_refresh(self, file_id):
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*)
+                FROM questions
+                WHERE file_id = ?
+                  AND (trim(subject) = '' OR trim(grade) = '')
+                """,
+                (file_id,),
+            ).fetchone()
+            return bool(row[0]) if row else False
+
     def rebuild_index(self):
         with self._connect() as connection:
             rebuild_fts_index(connection)
