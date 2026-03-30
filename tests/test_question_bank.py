@@ -58,6 +58,11 @@ class QuestionBankTests(unittest.TestCase):
         self.assertEqual(1, payload["total"])
         self.assertEqual("九年级", payload["results"][0]["grade"])
 
+    def test_search_questions_with_filters_only(self):
+        payload = self.repository.search_questions(query="", subject="数学", question_type="objective", page=1, page_size=10)
+        self.assertEqual(1, payload["total"])
+        self.assertEqual("数学", payload["results"][0]["subject"])
+
 
 if __name__ == "__main__":
     unittest.main()

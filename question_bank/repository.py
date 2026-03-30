@@ -116,6 +116,45 @@ class QuestionRepository:
             parsed_count = connection.execute("SELECT COUNT(*) FROM files WHERE parse_status = 'success'").fetchone()[0]
             return {"files": file_count, "questions": question_count, "parsed_files": parsed_count}
 
+    def get_filter_options(self):
+        with self._connect() as connection:
+            subjects = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT DISTINCT subject FROM questions WHERE trim(subject) <> '' ORDER BY subject"
+                ).fetchall()
+            ]
+            grades = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT DISTINCT grade FROM questions WHERE trim(grade) <> '' ORDER BY grade"
+                ).fetchall()
+            ]
+            question_types = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT DISTINCT question_type FROM questions WHERE trim(question_type) <> '' ORDER BY question_type"
+                ).fetchall()
+            ]
+            knowledge_points = [
+                row[0]
+                for row in connection.execute(
+                    """
+                    SELECT DISTINCT knowledge_point
+                    FROM questions
+                    WHERE trim(knowledge_point) <> ''
+                    ORDER BY knowledge_point
+                    LIMIT 200
+                    """
+                ).fetchall()
+            ]
+        return {
+            "subjects": subjects,
+            "grades": grades,
+            "question_types": question_types,
+            "knowledge_points": knowledge_points,
+        }
+
     def search_questions(
         self,
         query="",

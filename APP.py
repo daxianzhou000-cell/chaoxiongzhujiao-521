@@ -14,7 +14,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from urllib.error import URLError
-from urllib.parse import quote
+from urllib.parse import urlencode
 from urllib.request import urlopen
 
 import streamlit as st
@@ -70,6 +70,8 @@ LABEL_SYNC_BUTTON = "\U0001f504 \u626b\u63cf\u5e76\u5bfc\u5165\u540c\u6b65\u6587
 LABEL_SYNC_NOTE = "\u5efa\u8bae\u628a\u767e\u5ea6\u7f51\u76d8\u540c\u6b65\u76d8\u6307\u5411\u8fd9\u4e2a\u6587\u4ef6\u5939\uff0c\u5c31\u4e0d\u7528\u518d\u9010\u4e2a\u4e0b\u8f7d\u4e0a\u4f20\u4e86\u3002"
 LABEL_GRADE = "\u5e74\u7ea7"
 LABEL_SUBJECT = "\u79d1\u76ee"
+LABEL_QUESTION_TYPE = "\u9898\u578b"
+LABEL_KNOWLEDGE_POINT = "\u77e5\u8bc6\u70b9"
 LABEL_DOCS = "\u76f8\u5173\u6587\u6863"
 LABEL_EXTRACT = "\u81ea\u7531\u63d0\u53d6"
 LABEL_EMPTY_DOCS = "\u6682\u65e0\u8bb2\u4e49"
@@ -261,6 +263,10 @@ def init_state():
         "extract_errors": [],
         "extract_source_label": "",
         "extract_source_labels": [],
+        "filter_subject": "",
+        "filter_grade": "",
+        "filter_question_type": "",
+        "filter_knowledge_point": "",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -304,8 +310,22 @@ def format_question_result(item, index):
 
 def query_question_bank_locally(query, limit=24):
     repository = QuestionRepository(QUESTION_BANK_DB_PATH)
-    payload = repository.search_questions(query=query, page=1, page_size=limit)
+    payload = repository.search_questions(
+        query=query,
+        subject=st.session_state.get("filter_subject", "").strip(),
+        grade=st.session_state.get("filter_grade", "").strip(),
+        question_type=st.session_state.get("filter_question_type", "").strip(),
+        knowledge_point=st.session_state.get("filter_knowledge_point", "").strip(),
+        page=1,
+        page_size=limit,
+    )
     return [format_question_result(item, index) for index, item in enumerate(payload["results"])]
+
+
+@st.cache_data(show_spinner=False)
+def load_question_filter_options(db_path_text):
+    repository = QuestionRepository(Path(db_path_text))
+    return repository.get_filter_options()
 
 
 def clear_library_caches():
@@ -381,6 +401,10 @@ def get_library_file_entries_cached(library_dir_text, allowed_suffixes):
 
 def handle_search():
     query = st.session_state.query.strip()
+    has_filters = any(
+        st.session_state.get(key, "").strip()
+        for key in ("filter_subject", "filter_grade", "filter_question_type", "filter_knowledge_point")
+    )
     st.session_state.archive_content = ""
     st.session_state.generated_answers = ""
     st.session_state.archive_bytes = b""
@@ -389,7 +413,7 @@ def handle_search():
     st.session_state.extract_errors = []
     st.session_state.extract_source_label = ""
     st.session_state.extract_source_labels = []
-    if not query:
+    if not query and not has_filters:
         st.session_state.searched = False
         st.session_state.search_results = []
         st.session_state.search_errors = []
@@ -1793,7 +1817,11 @@ def query_indexed_documents(query, limit=24):
 
 def fetch_shared_search_candidates(query, limit=24):
     query_text = query.strip()
-    if not query_text:
+    has_filters = any(
+        st.session_state.get(key, "").strip()
+        for key in ("filter_subject", "filter_grade", "filter_question_type", "filter_knowledge_point")
+    )
+    if not query_text and not has_filters:
         return []
 
     request_url = f"{SHARED_SEARCH_API_URL.rstrip('/')}/search?q={quote(query_text)}&limit={limit}"
@@ -2547,24 +2575,10 @@ def render_notice():
 
 def render_sidebar():
     library_files = get_library_files()
+    filter_options = load_question_filter_options(str(QUESTION_BANK_DB_PATH.resolve()))
     with st.sidebar:
         st.header(LABEL_PROFILE)
         with st.expander(LABEL_HISTORY, expanded=False):
-            st.selectbox(LABEL_GRADE, ["\u5c0f\u5b66", "\u521d\u4e2d", "\u9ad8\u4e2d"])
-            st.selectbox(
-                LABEL_SUBJECT,
-                [
-                    "\u8bed\u6587",
-                    "\u6570\u5b66",
-                    "\u82f1\u8bed",
-                    "\u653f\u6cbb",
-                    "\u5386\u53f2",
-                    "\u5730\u7406",
-                    "\u751f\u7269",
-                    "\u7269\u7406",
-                    "\u5316\u5b66",
-                ],
-            )
             st.markdown(
                 f'<div class="doc-list-label">{LABEL_DOC_ITEM_ICON} {LABEL_HISTORY}</div>',
                 unsafe_allow_html=True,
@@ -2579,6 +2593,29 @@ def render_sidebar():
                         st.session_state.selected_document = file_name
             else:
                 st.markdown(f'<div class="doc-empty">{LABEL_EMPTY_DOCS}</div>', unsafe_allow_html=True)
+        with st.expander("筛选条件", expanded=True):
+            question_type_options = [""] + filter_options.get("question_types", [])
+            st.text_input(
+                LABEL_SUBJECT,
+                key="filter_subject",
+                placeholder="例如：语文、数学",
+            )
+            st.text_input(
+                LABEL_GRADE,
+                key="filter_grade",
+                placeholder="例如：九年级",
+            )
+            st.selectbox(
+                LABEL_QUESTION_TYPE,
+                question_type_options,
+                key="filter_question_type",
+                format_func=lambda value: value or "全部",
+            )
+            st.text_input(
+                LABEL_KNOWLEDGE_POINT,
+                key="filter_knowledge_point",
+                placeholder="例如：整式、病句修改",
+            )
         with st.expander(LABEL_THEME, expanded=False):
             st.color_picker(LABEL_COLOR, st.session_state.theme_color, key="theme_color")
             if st.button(LABEL_BG_BUTTON):
@@ -2817,7 +2854,16 @@ def fetch_shared_search_candidates(query, limit=24):
     if not query_text:
         return []
 
-    request_url = f"{SHARED_SEARCH_API_URL.rstrip('/')}/search?q={quote(query_text)}&page=1&page_size={limit}"
+    request_params = {
+        "q": query_text,
+        "page": 1,
+        "page_size": limit,
+        "subject": st.session_state.get("filter_subject", "").strip(),
+        "grade": st.session_state.get("filter_grade", "").strip(),
+        "question_type": st.session_state.get("filter_question_type", "").strip(),
+        "knowledge_point": st.session_state.get("filter_knowledge_point", "").strip(),
+    }
+    request_url = f"{SHARED_SEARCH_API_URL.rstrip('/')}/search?{urlencode(request_params)}"
     try:
         with urlopen(request_url, timeout=8) as response:
             payload = json.loads(response.read().decode("utf-8"))
