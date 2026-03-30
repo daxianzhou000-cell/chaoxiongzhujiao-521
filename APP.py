@@ -34,6 +34,11 @@ try:
 except ImportError:
     Document = None
 
+from question_bank.db import DEFAULT_DB_PATH
+from question_bank.exporter import build_docx_from_question_ids
+from question_bank.importer import import_paths
+from question_bank.repository import QuestionRepository
+
 
 st.set_page_config(page_title="\u8d85\u718a\u52a9\u6559", layout="wide")
 
@@ -42,6 +47,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 SYNC_CONFIG_PATH = PROJECT_ROOT / "sync_config.json"
 TEMP_IMAGE_DIR = Path(tempfile.gettempdir()) / "superbear_figures"
 SEARCH_INDEX_PATH = PROJECT_ROOT / "search_index.sqlite3"
+QUESTION_BANK_DB_PATH = Path(os.environ.get("PUDDING_QUESTION_DB", str(DEFAULT_DB_PATH)))
 SHARED_SEARCH_API_URL = os.environ.get("PUDDING_SHARED_SEARCH_URL", "http://127.0.0.1:8765")
 SUCCESS_MESSAGE = "\u2728 \u8d44\u6599\u5df2\u5b58\u5165\u8d85\u718a\u8d44\u6599\u5e93\uff01"
 SYNC_SUCCESS_TEMPLATE = "\u2728 \u5df2\u4ece\u540c\u6b65\u6587\u4ef6\u5939\u5bfc\u5165 {imported} \u4e2a\u6587\u4ef6\uff0c\u8df3\u8fc7 {skipped} \u4e2a\u91cd\u590d\u6587\u4ef6\u3002"
@@ -259,6 +265,47 @@ def init_state():
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+
+def import_files_into_question_bank(file_paths):
+    try:
+        return import_paths(file_paths, db_path=QUESTION_BANK_DB_PATH, rebuild_index=True)
+    except Exception as exc:
+        return {"errors": [{"file": "", "error": str(exc)}]}
+
+
+def format_question_result(item, index):
+    stem_text = (item.get("stem") or "").strip()
+    lines = [line for line in stem_text.splitlines() if line.strip()]
+    snippet = (item.get("snippet") or stem_text[:180]).strip()
+    return {
+        "id": f"question-{item.get('question_id', item.get('id', index))}",
+        "question_id": item.get("question_id", item.get("id")),
+        "file_name": item.get("file_name", ""),
+        "content": stem_text,
+        "lines": lines or ([stem_text] if stem_text else []),
+        "line_items": [{"text": line, "images": []} for line in (lines or ([stem_text] if stem_text else []))],
+        "image_paths": [],
+        "image_specs": [],
+        "source_path": item.get("source_path", ""),
+        "char_count": len(stem_text.replace("\n", "")),
+        "score": item.get("score", 0),
+        "snippet": snippet,
+        "shared_summary": False,
+        "subject": item.get("subject", ""),
+        "grade": item.get("grade", ""),
+        "question_type": item.get("question_type", ""),
+        "knowledge_point": item.get("knowledge_point", ""),
+        "answer": item.get("answer", ""),
+        "analysis": item.get("analysis", ""),
+        "source_ref": item.get("source_ref", ""),
+    }
+
+
+def query_question_bank_locally(query, limit=24):
+    repository = QuestionRepository(QUESTION_BANK_DB_PATH)
+    payload = repository.search_questions(query=query, page=1, page_size=limit)
+    return [format_question_result(item, index) for index, item in enumerate(payload["results"])]
 
 
 def clear_library_caches():
@@ -823,10 +870,10 @@ def import_file_to_library(source_path):
     target_path = DATA_DIR / source_path.name
     if target_path.exists():
         if target_path.stat().st_size == source_path.stat().st_size and get_file_hash(target_path) == get_file_hash(source_path):
-            return "skipped", target_path.name
+            return "skipped", target_path
         target_path = make_unique_target_path(target_path)
     shutil.copy2(source_path, target_path)
-    return "imported", target_path.name
+    return "imported", target_path
 
 
 def build_library_hash_index():
@@ -880,6 +927,7 @@ def sync_library_folder():
 
     imported_count = 0
     skipped_count = 0
+    imported_paths = []
     known_hashes = build_library_hash_index()
     try:
         for source_path in source_files:
@@ -887,10 +935,11 @@ def sync_library_folder():
             if source_hash in known_hashes:
                 skipped_count += 1
                 continue
-            status, _ = import_file_to_library(source_path)
+            status, imported_path = import_file_to_library(source_path)
             if status == "imported":
                 imported_count += 1
                 known_hashes[source_hash] = source_path.name
+                imported_paths.append(imported_path)
             else:
                 skipped_count += 1
     except Exception as exc:
@@ -901,6 +950,8 @@ def sync_library_folder():
     st.session_state.upload_error = ""
     st.session_state.upload_notice = SYNC_SUCCESS_TEMPLATE.format(imported=imported_count, skipped=skipped_count)
     clear_library_caches()
+    if imported_paths:
+        import_files_into_question_bank(imported_paths)
     try:
         ensure_search_index_ready(force=True)
     except Exception:
@@ -924,6 +975,7 @@ def save_uploaded_file(uploaded_file):
     st.session_state.upload_error = ""
     st.session_state.upload_notice = SUCCESS_MESSAGE
     clear_library_caches()
+    import_files_into_question_bank([target_path])
     try:
         ensure_search_index_ready(force=True)
     except Exception:
@@ -2758,6 +2810,102 @@ def render_results():
 def render_selected_document_notice():
     if st.session_state.selected_document:
         st.info(SELECTED_DOC_TEMPLATE.format(file_name=st.session_state.selected_document))
+
+
+def fetch_shared_search_candidates(query, limit=24):
+    query_text = query.strip()
+    if not query_text:
+        return []
+
+    request_url = f"{SHARED_SEARCH_API_URL.rstrip('/')}/search?q={quote(query_text)}&page=1&page_size={limit}"
+    try:
+        with urlopen(request_url, timeout=8) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except URLError as exc:
+        raise RuntimeError(f"题库服务不可用：{exc}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"题库服务返回异常：{exc}") from exc
+
+    if not payload.get("ok", False):
+        raise RuntimeError(payload.get("error", "共享题库服务未成功返回结果"))
+
+    return [format_question_result(item, index) for index, item in enumerate(payload.get("results", []))]
+
+
+def get_search_candidates(query):
+    errors = []
+    try:
+        candidates = fetch_shared_search_candidates(query)
+        st.session_state.search_backend_status = "当前搜索：题库 API"
+        st.session_state.search_backend_shared = True
+        return candidates, errors
+    except Exception as exc:
+        errors.append(str(exc))
+
+    try:
+        candidates = query_question_bank_locally(query)
+        st.session_state.search_backend_status = "当前搜索：本地题库"
+        st.session_state.search_backend_shared = False
+        return candidates, errors
+    except Exception as exc:
+        errors.append(str(exc))
+
+    st.session_state.search_backend_status = "当前搜索：不可用"
+    st.session_state.search_backend_shared = False
+    return [], errors
+
+
+def build_summary_results(candidates):
+    return list(candidates)
+
+
+def search_documents(query):
+    results, errors = get_search_candidates(query)
+    return build_summary_results(results), errors
+
+
+def build_archive_document(selected_items):
+    question_ids = [item.get("question_id") for item in selected_items if item.get("question_id")]
+    if not question_ids:
+        raise RuntimeError(LABEL_NO_SELECTION)
+    archive_bytes, _ = build_docx_from_question_ids(
+        question_ids,
+        query_text=st.session_state.query.strip(),
+        db_path=QUESTION_BANK_DB_PATH,
+        include_answer=True,
+        include_analysis=True,
+    )
+    return archive_bytes
+
+
+def load_detailed_results_for_current_query():
+    if not st.session_state.search_results:
+        return
+    st.session_state.extract_results = merge_extract_results(
+        st.session_state.extract_results,
+        st.session_state.search_results,
+    )
+    st.session_state.extract_errors = []
+    st.session_state.extract_source_label = "当前搜索结果"
+    source_labels = list(st.session_state.extract_source_labels)
+    if "当前搜索结果" not in source_labels:
+        source_labels.append("当前搜索结果")
+    st.session_state.extract_source_labels = source_labels
+    st.session_state.search_results_detailed = True
+    st.session_state.result_mode = LABEL_EXTRACT
+
+
+def load_detailed_results_for_item(item):
+    source_label = item.get("file_name", "题目")
+    st.session_state.extract_results = merge_extract_results(st.session_state.extract_results, [item])
+    st.session_state.extract_errors = []
+    st.session_state.extract_source_label = source_label
+    source_labels = list(st.session_state.extract_source_labels)
+    if source_label not in source_labels:
+        source_labels.append(source_label)
+    st.session_state.extract_source_labels = source_labels
+    st.session_state.search_results_detailed = True
+    st.session_state.result_mode = LABEL_EXTRACT
 
 
 init_state()
