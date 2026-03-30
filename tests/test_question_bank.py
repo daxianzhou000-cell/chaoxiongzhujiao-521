@@ -36,7 +36,7 @@ class QuestionBankTests(unittest.TestCase):
             ]
         )
         blocks = extract_all_question_blocks(sample_text)
-        records = [question_to_record(block, file_id=file_record["id"], subject="数学", grade="九年级") for block in blocks]
+        records = [question_to_record(block, file_id=file_record["id"], subject="语文", grade="九年级") for block in blocks]
         self.repository.replace_questions_for_file(file_record["id"], records)
 
     def tearDown(self):
@@ -55,14 +55,14 @@ class QuestionBankTests(unittest.TestCase):
         self.assertEqual("1", blocks[0]["source_ref"])
 
     def test_search_questions_with_fts(self):
-        payload = self.repository.search_questions(query="整式", subject="数学", page=1, page_size=10)
+        payload = self.repository.search_questions(query="整式", subject="语文", page=1, page_size=10)
         self.assertEqual(1, payload["total"])
         self.assertEqual("九年级", payload["results"][0]["grade"])
 
     def test_search_questions_with_filters_only(self):
-        payload = self.repository.search_questions(query="", subject="数学", question_type="objective", page=1, page_size=10)
+        payload = self.repository.search_questions(query="", subject="语文", question_type="objective", page=1, page_size=10)
         self.assertEqual(1, payload["total"])
-        self.assertEqual("数学", payload["results"][0]["subject"])
+        self.assertEqual("语文", payload["results"][0]["subject"])
 
     def test_infer_metadata_prefers_filename(self):
         inferred = infer_metadata_for_path(Path("data") / "九年级下学期期中语文试题.docx")
@@ -82,6 +82,41 @@ class QuestionBankTests(unittest.TestCase):
         )
         self.assertEqual("历史", inferred["subject"])
         self.assertEqual("高中", inferred["grade"])
+
+    def test_search_questions_matches_subject_metadata(self):
+        payload = self.repository.search_questions(query="语文", page=1, page_size=10)
+        self.assertEqual(2, payload["total"])
+
+    def test_search_questions_matches_filename_context(self):
+        file_record = self.repository.upsert_file(
+            file_path=self.temp_root / "讲义2.1 整式.docx",
+            file_type="docx",
+            file_size=123,
+            modified_ns=2,
+            content_hash="def",
+            parse_status="success",
+        )
+        records = [
+            {
+                "file_id": file_record["id"],
+                "subject": "数学",
+                "grade": "",
+                "chapter": "",
+                "section": "",
+                "knowledge_point": "",
+                "question_type": "objective",
+                "stem": "1. 已知 x=1，求 x+1",
+                "answer": "2",
+                "analysis": "",
+                "difficulty": "",
+                "source_page": "",
+                "source_ref": "1",
+                "dedup_hash": "extra-question-1",
+            }
+        ]
+        self.repository.replace_questions_for_file(file_record["id"], records)
+        payload = self.repository.search_questions(query="整式", page=1, page_size=20)
+        self.assertGreaterEqual(payload["total"], 2)
 
 
 if __name__ == "__main__":

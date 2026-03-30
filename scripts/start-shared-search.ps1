@@ -8,9 +8,14 @@ $errLog = Join-Path $projectRoot "shared-search-api.err.log"
 $preferredPython = "C:\Users\周宏伟\AppData\Local\Python\bin\python.exe"
 $pythonPath = if (Test-Path $preferredPython) { $preferredPython } else { "python" }
 
-$existing = Get-NetTCPConnection -LocalPort 8765 -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($existing -and $existing.OwningProcess -and $existing.OwningProcess -ne 0) {
-    Stop-Process -Id $existing.OwningProcess -Force
+$existingProcesses = Get-NetTCPConnection -LocalPort 8765 -ErrorAction SilentlyContinue |
+    Where-Object { $_.OwningProcess -and $_.OwningProcess -ne 0 } |
+    Select-Object -ExpandProperty OwningProcess -Unique
+
+foreach ($processId in $existingProcesses) {
+    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+}
+if ($existingProcesses) {
     Start-Sleep -Seconds 1
 }
 
