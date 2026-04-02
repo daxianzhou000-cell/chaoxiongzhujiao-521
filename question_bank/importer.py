@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 try:
@@ -15,7 +16,7 @@ except ImportError:
     PdfReader = None
 
 from .db import DEFAULT_DB_PATH
-from .parsing import extract_all_question_blocks, question_to_record
+from .parsing import extract_question_blocks, should_keep_question_record, structure_question_block
 from .repository import QuestionRepository
 
 
@@ -47,6 +48,39 @@ GRADE_PATTERNS = [
     ("初中", [r"初中"]),
     ("小学", [r"小学"]),
 ]
+
+SUBJECT_KEYWORDS_V2 = [
+    ("\u8bed\u6587", ["\u8bed\u6587", "\u4f5c\u6587", "\u6587\u8a00\u6587", "\u53e4\u8bd7\u6587", "\u540d\u8457", "\u75c5\u53e5", "\u540d\u8457\u9605\u8bfb"]),
+    ("\u6570\u5b66", ["\u6570\u5b66", "\u6574\u5f0f", "\u51e0\u4f55", "\u51fd\u6570", "\u65b9\u7a0b", "\u4e00\u5143\u4e00\u6b21\u65b9\u7a0b"]),
+    ("\u82f1\u8bed", ["\u82f1\u8bed", "english"]),
+    ("\u653f\u6cbb", ["\u653f\u6cbb", "\u9053\u6cd5", "\u9053\u5fb7\u4e0e\u6cd5\u6cbb"]),
+    ("\u5386\u53f2", ["\u5386\u53f2"]),
+    ("\u5730\u7406", ["\u5730\u7406"]),
+    ("\u751f\u7269", ["\u751f\u7269"]),
+    ("\u7269\u7406", ["\u7269\u7406"]),
+    ("\u5316\u5b66", ["\u5316\u5b66"]),
+]
+
+GRADE_PATTERNS_V2 = [
+    ("\u4e00\u5e74\u7ea7", [r"\u4e00\u5e74\u7ea7", r"\b1\u5e74\u7ea7\b"]),
+    ("\u4e8c\u5e74\u7ea7", [r"\u4e8c\u5e74\u7ea7", r"\b2\u5e74\u7ea7\b"]),
+    ("\u4e09\u5e74\u7ea7", [r"\u4e09\u5e74\u7ea7", r"\b3\u5e74\u7ea7\b"]),
+    ("\u56db\u5e74\u7ea7", [r"\u56db\u5e74\u7ea7", r"\b4\u5e74\u7ea7\b"]),
+    ("\u4e94\u5e74\u7ea7", [r"\u4e94\u5e74\u7ea7", r"\b5\u5e74\u7ea7\b"]),
+    ("\u516d\u5e74\u7ea7", [r"\u516d\u5e74\u7ea7", r"\b6\u5e74\u7ea7\b"]),
+    ("\u4e03\u5e74\u7ea7", [r"\u4e03\u5e74\u7ea7", r"7\u5e74\u7ea7", r"\u521d\u4e00", r"\u4e03\u4e0a", r"\u4e03\u4e0b"]),
+    ("\u516b\u5e74\u7ea7", [r"\u516b\u5e74\u7ea7", r"8\u5e74\u7ea7", r"\u521d\u4e8c", r"\u516b\u4e0a", r"\u516b\u4e0b"]),
+    ("\u4e5d\u5e74\u7ea7", [r"\u4e5d\u5e74\u7ea7", r"9\u5e74\u7ea7", r"\u521d\u4e09", r"\u4e5d\u4e0a", r"\u4e5d\u4e0b"]),
+    ("\u9ad8\u4e2d", [r"\u9ad8\u4e2d"]),
+    ("\u521d\u4e2d", [r"\u521d\u4e2d"]),
+    ("\u5c0f\u5b66", [r"\u5c0f\u5b66"]),
+]
+
+TOPIC_GRADE_HINTS = [
+    ("\u4e03\u5e74\u7ea7", ["\u6574\u5f0f", "\u5355\u9879\u5f0f", "\u591a\u9879\u5f0f"]),
+]
+
+UNIT_MARKER_PATTERN = re.compile(r"(第[一二三四五六七八九十]+单元)")
 
 
 def read_txt_file(file_path):
@@ -125,7 +159,7 @@ def infer_subject_from_text(text):
     source_text = normalize_text(text).lower()
     if not source_text:
         return ""
-    for subject, keywords in SUBJECT_KEYWORDS:
+    for subject, keywords in SUBJECT_KEYWORDS_V2:
         for keyword in keywords:
             if keyword.lower() in source_text:
                 return subject
@@ -136,14 +170,72 @@ def infer_grade_from_text(text):
     source_text = normalize_text(text)
     if not source_text:
         return ""
-    for grade, patterns in GRADE_PATTERNS:
+    for grade, patterns in GRADE_PATTERNS_V2:
         for pattern in patterns:
             if re.search(pattern, source_text, re.IGNORECASE):
                 return grade
     return ""
 
 
-def infer_metadata_for_path(file_path, default_subject="", default_grade=""):
+def infer_grade_from_topic_text(text, subject=""):
+    source_text = normalize_text(text)
+    if not source_text:
+        return ""
+    if subject and subject != "数学":
+        return ""
+    for grade, keywords in TOPIC_GRADE_HINTS:
+        if any(keyword in source_text for keyword in keywords):
+            return grade
+    return ""
+
+
+def infer_grade_from_repository_context(repository, file_path, subject="", content_text=""):
+    if repository is None:
+        return ""
+
+    resolved_path = Path(file_path)
+    file_name = resolved_path.name
+    unit_match = UNIT_MARKER_PATTERN.search(file_name)
+    unit_marker = unit_match.group(1) if unit_match else ""
+    parent_dir = str(resolved_path.parent)
+    subject = normalize_text(subject)
+    content_text = normalize_text(content_text)
+
+    scores = Counter()
+    for peer in repository.list_files():
+        peer_path = Path(peer["file_path"])
+        if peer_path == resolved_path:
+            continue
+        if str(peer_path.parent) != parent_dir:
+            continue
+
+        peer_grade = infer_grade_from_text(peer["filename"])
+        if not peer_grade:
+            continue
+
+        score = 1
+        if unit_marker and unit_marker in peer["filename"]:
+            score += 4
+        if subject and subject in peer["filename"]:
+            score += 2
+        if any(keyword in file_name for keyword in ("期中", "期末", "试卷", "试题")) and any(
+            keyword in peer["filename"] for keyword in ("期中", "期末", "试卷", "试题")
+        ):
+            score += 2
+        if "知识记诵手册" in file_name and "知识记诵手册" not in peer["filename"]:
+            score += 2
+
+        scores[peer_grade] += score
+
+    if scores:
+        top_two = scores.most_common(2)
+        if len(top_two) == 1 or top_two[0][1] >= top_two[1][1] + 2:
+            return top_two[0][0]
+
+    return infer_grade_from_topic_text(content_text or file_name, subject=subject)
+
+
+def infer_metadata_for_path(file_path, default_subject="", default_grade="", content_text="", repository=None):
     resolved_path = Path(file_path)
     file_name = resolved_path.name
     directory_parts = list(resolved_path.parent.parts)
@@ -163,6 +255,24 @@ def infer_metadata_for_path(file_path, default_subject="", default_grade=""):
             if grade:
                 break
 
+    content_source = normalize_text(content_text)
+    if content_source:
+        if not subject:
+            subject = infer_subject_from_text(content_source)
+        if not grade:
+            grade = infer_grade_from_text(content_source)
+
+    if not grade:
+        grade = infer_grade_from_topic_text(content_source or file_name, subject=subject)
+
+    if not grade:
+        grade = infer_grade_from_repository_context(
+            repository,
+            resolved_path,
+            subject=subject,
+            content_text=content_source,
+        )
+
     warnings = []
     if not subject:
         warnings.append("subject")
@@ -175,6 +285,39 @@ def infer_metadata_for_path(file_path, default_subject="", default_grade=""):
         "warnings": warnings,
         "source_path": str(resolved_path),
     }
+
+
+def build_metadata_hint_text(blocks, limit=6):
+    snippets = []
+    for block in blocks[:limit]:
+        raw = normalize_text(block.get("raw_content", ""))
+        if raw:
+            snippets.append(raw[:300])
+    return "\n".join(snippets)
+
+
+def refresh_missing_metadata(repository):
+    refreshed = {"files_touched": 0, "questions_subject_filled": 0, "questions_grade_filled": 0}
+    for file_record in repository.list_files():
+        needs_refresh = repository.file_needs_metadata_refresh(file_record["id"]) or repository.file_blocks_need_metadata_refresh(
+            file_record["id"]
+        )
+        if not needs_refresh:
+            continue
+        blocks = repository.list_question_blocks_for_file(file_record["id"])
+        metadata = infer_metadata_for_path(
+            file_record["file_path"],
+            content_text=build_metadata_hint_text(blocks),
+            repository=repository,
+        )
+        if not metadata["subject"] and not metadata["grade"]:
+            continue
+        summary = repository.fill_missing_metadata(file_record["id"], subject=metadata["subject"], grade=metadata["grade"])
+        if summary["questions_subject_filled"] or summary["questions_grade_filled"]:
+            refreshed["files_touched"] += 1
+            refreshed["questions_subject_filled"] += summary["questions_subject_filled"]
+            refreshed["questions_grade_filled"] += summary["questions_grade_filled"]
+    return refreshed
 
 
 def import_paths(
@@ -224,7 +367,18 @@ def import_paths(
         )
         try:
             content_text = load_file_text(path)
-            inferred = infer_metadata_for_path(path, default_subject=subject, default_grade=grade)
+            question_blocks = extract_question_blocks(
+                content_text,
+                subject="",
+                grade="",
+            )
+            inferred = infer_metadata_for_path(
+                path,
+                default_subject=subject,
+                default_grade=grade,
+                content_text=build_metadata_hint_text(question_blocks),
+                repository=repository,
+            )
             if inferred["warnings"]:
                 summary["inference_warnings"].append(
                     {
@@ -232,19 +386,30 @@ def import_paths(
                         "missing": inferred["warnings"],
                     }
                 )
-            question_blocks = extract_all_question_blocks(content_text)
-            question_records = [
-                question_to_record(
-                    block,
-                    file_id=file_record["id"],
-                    subject=inferred["subject"],
-                    grade=inferred["grade"],
-                    chapter=chapter,
-                    section=section,
-                    difficulty=difficulty,
-                )
-                for block in question_blocks
-            ]
+            for block in question_blocks:
+                if inferred["subject"] and not block.get("subject"):
+                    block["subject"] = inferred["subject"]
+                if inferred["grade"] and not block.get("grade"):
+                    block["grade"] = inferred["grade"]
+            stored_blocks = repository.replace_question_blocks_for_file(file_record["id"], question_blocks)
+            question_records = []
+            for block in stored_blocks:
+                try:
+                    question_record = structure_question_block(
+                        block,
+                        file_id=file_record["id"],
+                        subject=inferred["subject"],
+                        grade=inferred["grade"],
+                        chapter=chapter,
+                        section=section,
+                        difficulty=difficulty,
+                        block_id=block["id"],
+                    )
+                    repository.mark_question_block_status(block["id"], "success", "")
+                    question_records.append(question_record)
+                except Exception as exc:
+                    repository.mark_question_block_status(block["id"], "failed", str(exc))
+            question_records = [record for record in question_records if should_keep_question_record(record)]
             repository.replace_questions_for_file(file_record["id"], question_records)
             repository.mark_file_status(file_record["id"], "success", "")
             summary["imported_files"] += 1
@@ -256,6 +421,8 @@ def import_paths(
 
     if rebuild_index:
         repository.rebuild_index()
+    refresh_summary = refresh_missing_metadata(repository)
+    summary.update(refresh_summary)
     return summary
 
 

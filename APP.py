@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from collections import Counter
 from copy import deepcopy
 from datetime import date
 from hashlib import sha256
@@ -21,8 +22,9 @@ import streamlit as st
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from docx.shape import InlineShape
-from docx.shared import Emu, Inches
+from docx.shared import Emu, Inches, Pt
 from docx.enum.text import WD_PARAGRAPH_ALIGNMENT
+from docx.oxml.ns import qn
 
 try:
     from PIL import Image
@@ -38,6 +40,7 @@ from question_bank.db import DEFAULT_DB_PATH
 from question_bank.exporter import build_docx_from_question_ids
 from question_bank.importer import import_paths
 from question_bank.repository import QuestionRepository
+from question_bank.text_utils import normalize_math_text
 
 
 st.set_page_config(page_title="\u8d85\u718a\u52a9\u6559", layout="wide")
@@ -98,6 +101,20 @@ CARD_PICK_LABEL = "\u52fe\u9009\u6b64\u9898"
 SELECTED_DOC_TEMPLATE = "\u2728 \u5df2\u9009\u4e2d\uff1a{file_name}\uff0c\u51c6\u5907\u4e3a\u60a8\u68c0\u7d22\u77e5\u8bc6\u70b9\u3002"
 RESULT_FROM_TEMPLATE = "\u6765\u81ea {file_name} \u7684\u76f8\u5173\u5185\u5bb9"
 ARCHIVE_FILENAME = "\u7cbe\u9009\u8bb2\u4e49.docx"
+RESULT_BUCKET_FILTER_OPTIONS = ["全部", "阅读", "作文", "古诗文", "名著", "病句", "语言运用", "综合实践", "选择", "填空", "解答", "其他"]
+DISPLAY_BUCKET_LABELS = {
+    "reading": "阅读",
+    "writing": "作文",
+    "classical": "古诗文",
+    "classic": "名著",
+    "sentence": "病句",
+    "language": "语言运用",
+    "practice": "综合实践",
+    "objective": "选择",
+    "fill_blank": "填空",
+    "subjective": "解答",
+    "other": "其他",
+}
 ERROR_DATA_DIR = "`data` \u5f53\u524d\u662f\u6587\u4ef6\uff0c\u4e0d\u662f\u6587\u4ef6\u5939\uff0c\u6682\u65f6\u65e0\u6cd5\u5b58\u50a8\u4e0a\u4f20\u8d44\u6599\u3002"
 ERROR_SYNC_FOLDER_REQUIRED = "\u8bf7\u5148\u586b\u5199\u8981\u540c\u6b65\u7684\u8d44\u6599\u6587\u4ef6\u5939\u8def\u5f84\u3002"
 ERROR_SYNC_FOLDER_NOT_FOUND = "\u627e\u4e0d\u5230\u8fd9\u4e2a\u540c\u6b65\u6587\u4ef6\u5939\uff0c\u8bf7\u786e\u8ba4\u8def\u5f84\u662f\u5426\u6b63\u786e\u3002"
@@ -267,6 +284,7 @@ def init_state():
         "filter_grade": "",
         "filter_question_type": "",
         "filter_knowledge_point": "",
+        "result_bucket_filter": "全部",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -281,19 +299,25 @@ def import_files_into_question_bank(file_paths):
 
 
 def format_question_result(item, index):
-    stem_text = (item.get("stem") or "").strip()
-    lines = [line for line in stem_text.splitlines() if line.strip()]
-    snippet = (item.get("snippet") or stem_text[:180]).strip()
+    raw_text = (item.get("raw_content") or item.get("stem") or "").strip()
+    stem_text = (item.get("stem") or raw_text).strip()
+    lines = [line for line in raw_text.splitlines() if line.strip()]
+    snippet = clean_result_preview_text(item.get("snippet") or raw_text[:180])
+    sources = item.get("sources") or []
+    source_count = int(item.get("source_count") or max(len(sources), 1))
+    display_bucket = item.get("display_bucket", "")
+    display_bucket_label = DISPLAY_BUCKET_LABELS.get(display_bucket, item.get("display_bucket_label", "") or "其他")
     return {
-        "id": f"question-{item.get('question_id', item.get('id', index))}",
+        "id": f"question-{item.get('block_id', item.get('question_id', item.get('id', index)))}",
         "question_id": item.get("question_id", item.get("id")),
-        "file_name": item.get("file_name", ""),
-        "content": stem_text,
+        "block_id": item.get("block_id", item.get("id")),
+        "file_name": item.get("file_name") or item.get("filename", ""),
+        "content": clean_result_preview_text(raw_text),
         "lines": lines or ([stem_text] if stem_text else []),
         "line_items": [{"text": line, "images": []} for line in (lines or ([stem_text] if stem_text else []))],
         "image_paths": [],
         "image_specs": [],
-        "source_path": item.get("source_path", ""),
+        "source_path": item.get("source_path") or item.get("file_path", ""),
         "char_count": len(stem_text.replace("\n", "")),
         "score": item.get("score", 0),
         "snippet": snippet,
@@ -305,7 +329,87 @@ def format_question_result(item, index):
         "answer": item.get("answer", ""),
         "analysis": item.get("analysis", ""),
         "source_ref": item.get("source_ref", ""),
+        "raw_content": raw_text,
+        "dedup_hash": item.get("dedup_hash", ""),
+        "source_count": source_count,
+        "sources": sources,
+        "display_bucket": display_bucket,
+        "display_bucket_label": display_bucket_label,
     }
+
+
+def clean_result_preview_text(text):
+    cleaned_lines = []
+    pending_blank = False
+    for raw_line in (text or "").replace("\r\n", "\n").splitlines():
+        line = raw_line.strip()
+        line = SPECIAL_PREFIX_PATTERN.sub("", line).strip()
+        line = re.sub(r"\s+", " ", line)
+        line = re.sub(r"[·•|]{2,}", " ", line).strip()
+        if not line:
+            if cleaned_lines:
+                pending_blank = True
+            continue
+        if pending_blank:
+            cleaned_lines.append("")
+            pending_blank = False
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines).strip()
+
+
+def get_source_selector_key(item, scope="search"):
+    return f"{scope}_source_choice_{item['id']}"
+
+
+def resolve_item_with_selected_source(item, scope="search"):
+    sources = item.get("sources") or []
+    if not sources:
+        return item
+
+    selector_key = get_source_selector_key(item, scope=scope)
+    selected_question_id = st.session_state.get(selector_key, item.get("question_id"))
+    selected_source = next(
+        (source for source in sources if source.get("question_id") == selected_question_id),
+        None,
+    )
+    if selected_source is None:
+        selected_source = sources[0]
+        st.session_state[selector_key] = selected_source.get("question_id")
+
+    resolved_item = dict(item)
+    resolved_item["question_id"] = selected_source.get("question_id", item.get("question_id"))
+    resolved_item["file_name"] = selected_source.get("file_name", item.get("file_name", ""))
+    resolved_item["source_path"] = selected_source.get("source_path", item.get("source_path", ""))
+    resolved_item["source_ref"] = selected_source.get("source_ref", item.get("source_ref", ""))
+    resolved_item["selected_source_question_id"] = resolved_item["question_id"]
+    return resolved_item
+
+
+def render_source_selector(item, scope="search"):
+    sources = item.get("sources") or []
+    if len(sources) <= 1:
+        return resolve_item_with_selected_source(item, scope=scope)
+
+    selector_key = get_source_selector_key(item, scope=scope)
+    options = [source.get("question_id") for source in sources if source.get("question_id")]
+    labels = {
+        source.get("question_id"): (
+            f"{source.get('file_name') or '未知来源'}"
+            + (f" · 题号 {source.get('source_ref')}" if source.get("source_ref") else "")
+        )
+        for source in sources
+        if source.get("question_id")
+    }
+    if selector_key not in st.session_state and options:
+        st.session_state[selector_key] = options[0]
+    st.selectbox(
+        "来源",
+        options,
+        key=selector_key,
+        format_func=lambda value: labels.get(value, str(value)),
+        label_visibility="collapsed",
+    )
+    return resolve_item_with_selected_source(item, scope=scope)
 
 
 def query_question_bank_locally(query, limit=24):
@@ -413,6 +517,7 @@ def handle_search():
     st.session_state.extract_errors = []
     st.session_state.extract_source_label = ""
     st.session_state.extract_source_labels = []
+    st.session_state.result_bucket_filter = "全部"
     if not query and not has_filters:
         st.session_state.searched = False
         st.session_state.search_results = []
@@ -707,17 +812,20 @@ def render_styles():
             font-size: 18px;
             font-weight: 800;
             margin-bottom: 10px;
+            line-height: 1.45;
+            letter-spacing: 0.01em;
         }
         .result-card-body {
             color: #4d3b3b;
             font-size: 15px;
-            line-height: 1.75;
+            line-height: 1.8;
             min-height: 0;
             max-height: 320px;
             overflow-y: auto;
-            padding: 2px 6px 4px 0;
+            padding: 4px 6px 6px 0;
             white-space: pre-wrap;
             word-wrap: break-word;
+            font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
         }
         .result-card-body::-webkit-scrollbar {
             width: 10px;
@@ -727,10 +835,11 @@ def render_styles():
             border-radius: 999px;
         }
         .result-card-line {
-            margin-bottom: 6px;
+            margin-bottom: 10px;
             word-break: break-word;
             white-space: pre-wrap;
             word-wrap: break-word;
+            line-height: 1.8;
         }
         .result-card-line sup,
         .result-card-line sub {
@@ -2123,7 +2232,7 @@ def image_path_to_data_uri(image_path):
 
 
 def format_math_markup_to_html(text):
-    escaped = html.escape(text)
+    escaped = html.escape(normalize_math_text(text))
     escaped = re.sub(r"\^\(([^)]+)\)", r"<sup>\1</sup>", escaped)
     escaped = re.sub(r"_\(([^)]+)\)", r"<sub>\1</sub>", escaped)
     escaped = re.sub(r"\^([A-Za-z0-9+\-=])", r"<sup>\1</sup>", escaped)
@@ -2216,6 +2325,7 @@ def normalize_line_items_for_display(line_items):
 
 
 def render_result_card(item):
+    item = resolve_item_with_selected_source(item, scope="extract")
     st.markdown('<div class="result-card-shell">', unsafe_allow_html=True)
     container = st.container(border=True)
     with container:
@@ -2233,6 +2343,9 @@ def render_result_card(item):
                 f'<div class="result-card-title">{RESULT_FROM_TEMPLATE.format(file_name=item["file_name"])}</div>',
                 unsafe_allow_html=True,
             )
+            if int(item.get("source_count") or 1) > 1:
+                st.caption(f"当前题共 {item['source_count']} 个来源，可切换导出来源。")
+                item = render_source_selector(item, scope="extract")
             st.markdown('<div class="result-card-body">', unsafe_allow_html=True)
             line_items = item.get("line_items") or [{"text": line, "images": []} for line in item.get("lines", [])]
             line_items = normalize_line_items_for_display(line_items)
@@ -2246,11 +2359,12 @@ def render_result_card(item):
 
 
 def add_line_to_document(paragraph, line, image_paths, image_specs):
+    line = normalize_math_text(line)
     last_index = 0
     for match in FIGURE_PLACEHOLDER_PATTERN.finditer(line):
         text_segment = line[last_index:match.start()]
         if text_segment:
-            paragraph.add_run(text_segment)
+            style_export_run(paragraph.add_run(text_segment))
         image_index = int(match.group(1)) if match.group(1) is not None else None
         image_path = image_paths[image_index] if image_index is not None and 0 <= image_index < len(image_paths) else ""
         if image_path and Path(image_path).exists():
@@ -2264,10 +2378,10 @@ def add_line_to_document(paragraph, line, image_paths, image_specs):
                 picture_run.add_picture(image_path)
         else:
             fallback_run = paragraph.add_run("[FIG]")
-            fallback_run.bold = True
+            style_export_run(fallback_run, bold=True)
         last_index = match.end()
     if last_index < len(line):
-        paragraph.add_run(line[last_index:])
+        style_export_run(paragraph.add_run(line[last_index:]))
 
 
 def add_question_block_to_document(document, lines, image_paths, image_specs):
@@ -2298,7 +2412,7 @@ def normalize_lines_for_export(lines):
     pending_gap = False
 
     for raw_line in lines:
-        line = raw_line.rstrip()
+        line = normalize_math_text(raw_line).rstrip()
         if not line.strip():
             if normalized:
                 pending_gap = True
@@ -2329,6 +2443,13 @@ def set_export_paragraph_style(paragraph, space_after_pt=4):
     paragraph.paragraph_format.space_after = Inches(space_after_pt / 72)
     paragraph.paragraph_format.line_spacing = 1.2
     paragraph.alignment = WD_PARAGRAPH_ALIGNMENT.LEFT
+
+
+def style_export_run(run, *, bold=False, font_size=11):
+    run.bold = bold
+    run.font.name = "Microsoft YaHei"
+    run._element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
+    run.font.size = Pt(font_size)
 
 
 def add_answer_space(document, line_count):
@@ -2373,9 +2494,9 @@ def add_renumbered_question_block(document, item, new_number):
     first_paragraph = document.add_paragraph()
     set_export_paragraph_style(first_paragraph)
     prefix_run = first_paragraph.add_run(f"{new_number}.")
-    prefix_run.bold = True
+    style_export_run(prefix_run, bold=True)
     if first_line:
-        first_paragraph.add_run(" ")
+        style_export_run(first_paragraph.add_run(" "))
         add_line_to_document(first_paragraph, first_line, item.get("image_paths", []), item.get("image_specs", []))
 
     for line in lines[1:]:
@@ -2442,7 +2563,7 @@ def get_selected_results():
     for item in st.session_state.extract_results:
         checkbox_key = f"archive_pick_{item['id']}"
         if st.session_state.get(checkbox_key, False):
-            selected.append(item)
+            selected.append(resolve_item_with_selected_source(item, scope="extract"))
     return selected
 
 
@@ -2712,20 +2833,126 @@ def render_mode_switch():
     st.markdown("</div>", unsafe_allow_html=True)
 
 
+def get_filtered_search_results():
+    selected_bucket = st.session_state.get("result_bucket_filter", "全部")
+    if selected_bucket == "全部":
+        return list(st.session_state.search_results)
+    return [
+        item
+        for item in st.session_state.search_results
+        if (item.get("display_bucket_label") or "其他") == selected_bucket
+    ]
+
+
+def render_result_bucket_filter():
+    if not st.session_state.search_results:
+        return
+    available_labels = {
+        item.get("display_bucket_label") or "其他"
+        for item in st.session_state.search_results
+    }
+    options = [option for option in RESULT_BUCKET_FILTER_OPTIONS if option == "全部" or option in available_labels]
+    if st.session_state.get("result_bucket_filter", "全部") not in options:
+        st.session_state.result_bucket_filter = "全部"
+    st.radio(
+        "题型筛选",
+        options=options,
+        key="result_bucket_filter",
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+
+
+def get_filtered_search_results():
+    selected_bucket = st.session_state.get("result_bucket_filter", "全部")
+    if selected_bucket == "全部":
+        return list(st.session_state.search_results)
+    return [
+        item
+        for item in st.session_state.search_results
+        if (item.get("display_bucket_label") or "其他") == selected_bucket
+    ]
+
+
+def render_result_bucket_filter():
+    if not st.session_state.search_results:
+        return
+    available_labels = {
+        item.get("display_bucket_label") or "其他"
+        for item in st.session_state.search_results
+    }
+    options = [option for option in RESULT_BUCKET_FILTER_OPTIONS if option == "全部" or option in available_labels]
+    if st.session_state.get("result_bucket_filter", "全部") not in options:
+        st.session_state.result_bucket_filter = "全部"
+    st.radio(
+        "题型筛选",
+        options=options,
+        key="result_bucket_filter",
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+
+
+def get_filtered_search_results():
+    selected_bucket = st.session_state.get("result_bucket_filter", "全部")
+    if selected_bucket == "全部":
+        return list(st.session_state.search_results)
+    return [
+        item
+        for item in st.session_state.search_results
+        if (item.get("display_bucket_label") or "其他") == selected_bucket
+    ]
+
+
+def render_result_bucket_filter():
+    if not st.session_state.search_results:
+        return
+    counts = Counter((item.get("display_bucket_label") or "其他") for item in st.session_state.search_results)
+    options = [option for option in RESULT_BUCKET_FILTER_OPTIONS if option == "全部" or counts.get(option, 0) > 0]
+    if st.session_state.get("result_bucket_filter", "全部") not in options:
+        st.session_state.result_bucket_filter = "全部"
+    st.radio(
+        "题型筛选",
+        options=options,
+        key="result_bucket_filter",
+        horizontal=True,
+        label_visibility="collapsed",
+        format_func=lambda option: option if option == "全部" else f"{option} ({counts.get(option, 0)})",
+    )
+
+
 def render_related_documents():
     st.markdown('<div class="result-section">', unsafe_allow_html=True)
     st.subheader(LABEL_RELATED_RESULTS)
-    if not st.session_state.search_results:
-        st.info(LABEL_NO_RELATED_DOCS)
+    visible_results = get_filtered_search_results()
+    if not visible_results:
+        if st.session_state.search_results:
+            st.info("当前题型筛选下暂无结果，请切换到其他题型或返回“全部”。")
+        else:
+            st.info(LABEL_NO_RELATED_DOCS)
         st.markdown("</div>", unsafe_allow_html=True)
         return
-    for index, item in enumerate(st.session_state.search_results):
+    st.caption(f"当前显示 {len(visible_results)} / {len(st.session_state.search_results)} 条结果")
+    for index, item in enumerate(visible_results):
+        item = resolve_item_with_selected_source(item, scope="search")
         name_col, action_col, download_col = st.columns([4, 1.6, 1.6], gap="small", vertical_alignment="top")
         with name_col:
             st.markdown(
                 f'<div class="result-card"><div class="result-card-title">{RESULT_FROM_TEMPLATE.format(file_name=item["file_name"])}</div><div class="result-card-body"><div class="result-card-line">{format_math_markup_to_html(item.get("snippet") or item.get("content") or "")}</div></div></div>',
                 unsafe_allow_html=True,
             )
+            if item.get("display_bucket_label"):
+                st.caption(f"题型：{item['display_bucket_label']}")
+            source_count = int(item.get("source_count") or 1)
+            if source_count > 1:
+                st.caption(f"共 {source_count} 个来源文件，当前展示代表题。")
+                with st.expander("查看来源列表", expanded=False):
+                    item = render_source_selector(item, scope="search")
+                    for source in item.get("sources", []):
+                        file_name = source.get("file_name") or "未知来源"
+                        source_ref = source.get("source_ref") or ""
+                        suffix = f" · 题号 {source_ref}" if source_ref else ""
+                        st.write(f"{file_name}{suffix}")
         with action_col:
             added_count = count_extract_results_for_source(item.get("source_path", ""))
             button_label = "加入待选区" if added_count == 0 else f"继续加入 ({added_count})"
@@ -2838,6 +3065,7 @@ def render_extract_mode():
 def render_results():
     render_search_header(top_search=True)
     render_mode_switch()
+    render_result_bucket_filter()
     if st.session_state.result_mode == LABEL_DOCS:
         render_related_documents()
     else:
@@ -2911,17 +3139,88 @@ def search_documents(query):
 
 
 def build_archive_document(selected_items):
-    question_ids = [item.get("question_id") for item in selected_items if item.get("question_id")]
-    if not question_ids:
+    if Document is None:
+        raise RuntimeError(LABEL_DOCX_MISSING)
+    if not selected_items:
         raise RuntimeError(LABEL_NO_SELECTION)
-    archive_bytes, _ = build_docx_from_question_ids(
-        question_ids,
-        query_text=st.session_state.query.strip(),
-        db_path=QUESTION_BANK_DB_PATH,
-        include_answer=True,
-        include_analysis=True,
-    )
-    return archive_bytes
+
+    document = Document()
+    document.add_heading(LABEL_ARCHIVE_BOOK_TITLE, level=1)
+    intro = document.add_paragraph()
+    set_export_paragraph_style(intro, space_after_pt=6)
+    style_export_run(intro.add_run(f"{LABEL_RESULTS_TITLE}: {st.session_state.query.strip()}"), font_size=11)
+
+    for index, item in enumerate(selected_items, start=1):
+        export_item = dict(item)
+        raw_text = (item.get("raw_content") or item.get("content") or "").strip()
+        export_item["lines"] = [line for line in raw_text.splitlines() if line.strip()]
+        export_item["line_items"] = [{"text": line, "images": []} for line in export_item["lines"]]
+        add_renumbered_question_block(document, export_item, index)
+
+    if any((item.get("answer") or "").strip() or (item.get("analysis") or "").strip() for item in selected_items):
+        document.add_heading(LABEL_ANSWER_SECTION, level=2)
+        for index, item in enumerate(selected_items, start=1):
+            answer_text = (item.get("answer") or "").strip()
+            analysis_text = (item.get("analysis") or "").strip()
+            if not answer_text and not analysis_text:
+                continue
+            paragraph = document.add_paragraph()
+            set_export_paragraph_style(paragraph, space_after_pt=2)
+            style_export_run(paragraph.add_run(f"{index}. "), bold=True)
+            if answer_text:
+                style_export_run(paragraph.add_run(f"答案：{answer_text}"))
+            if analysis_text:
+                detail = document.add_paragraph()
+                set_export_paragraph_style(detail, space_after_pt=6)
+                style_export_run(detail.add_run(f"解析：{analysis_text}"))
+
+    buffer = BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def build_archive_document(selected_items):
+    if Document is None:
+        raise RuntimeError(LABEL_DOCX_MISSING)
+    if not selected_items:
+        raise RuntimeError(LABEL_NO_SELECTION)
+
+    document = Document()
+    document.add_heading(LABEL_ARCHIVE_BOOK_TITLE, level=1)
+    intro = document.add_paragraph()
+    set_export_paragraph_style(intro, space_after_pt=6)
+    style_export_run(intro.add_run(f"{LABEL_RESULTS_TITLE}: {st.session_state.query.strip()}"), font_size=11)
+
+    for index, item in enumerate(selected_items, start=1):
+        export_item = dict(item)
+        raw_text = normalize_math_text((item.get("raw_content") or item.get("content") or "").strip())
+        export_item["lines"] = [line for line in raw_text.splitlines() if line.strip()]
+        export_item["line_items"] = [{"text": line, "images": []} for line in export_item["lines"]]
+        add_renumbered_question_block(document, export_item, index)
+
+    if any((item.get("answer") or "").strip() or (item.get("analysis") or "").strip() for item in selected_items):
+        document.add_heading(LABEL_ANSWER_SECTION, level=2)
+        for index, item in enumerate(selected_items, start=1):
+            answer_text = normalize_math_text((item.get("answer") or "").strip())
+            analysis_text = normalize_math_text((item.get("analysis") or "").strip())
+            if not answer_text and not analysis_text:
+                continue
+
+            paragraph = document.add_paragraph()
+            set_export_paragraph_style(paragraph, space_after_pt=2)
+            style_export_run(paragraph.add_run(f"{index}. "), bold=True)
+            if answer_text:
+                style_export_run(paragraph.add_run("答案："))
+                style_export_run(paragraph.add_run(answer_text))
+            if analysis_text:
+                detail = document.add_paragraph()
+                set_export_paragraph_style(detail, space_after_pt=6)
+                style_export_run(detail.add_run("解析："))
+                style_export_run(detail.add_run(analysis_text))
+
+    buffer = BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
 
 
 def load_detailed_results_for_current_query():

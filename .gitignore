@@ -4,8 +4,10 @@ __pycache__/
 tests/.tmp/
 *.sqlite3
 *.sqlite3-*
+*.sqlite3.before_*.bak
 *.db
 *.db-*
+.pip-tmp/
 shared_search_index.json
 sync_config.json
 tmp_*.txt

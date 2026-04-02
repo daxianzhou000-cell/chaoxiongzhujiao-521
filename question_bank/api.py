@@ -58,13 +58,15 @@ def search(
     for item in payload["results"]:
         results.append(
             {
-                "question_id": item["id"],
+                "question_id": item.get("question_id"),
+                "block_id": item.get("block_id", item["id"]),
                 "file_id": item["file_id"],
                 "file_name": item["filename"],
                 "source_path": item["file_path"],
                 "score": item["score"],
                 "snippet": item["snippet"],
                 "stem": item["stem"],
+                "raw_content": item.get("raw_content", item["stem"]),
                 "answer": item["answer"],
                 "analysis": item["analysis"],
                 "knowledge_point": item["knowledge_point"],
@@ -73,6 +75,11 @@ def search(
                 "question_type": item["question_type"],
                 "source_page": item["source_page"],
                 "source_ref": item["source_ref"],
+                "dedup_hash": item.get("dedup_hash", ""),
+                "source_count": item.get("source_count", 1),
+                "sources": item.get("sources", []),
+                "display_bucket": item.get("display_bucket", ""),
+                "display_bucket_label": item.get("display_bucket_label", ""),
             }
         )
     return {
